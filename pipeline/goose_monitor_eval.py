@@ -10,6 +10,14 @@ labelled ground 4-10 m away on val, measured below). Ring index = nearest of the
   python -m pipeline.goose_monitor_eval ... --split heldout:b --mc-passes 8 --ensemble <run dir> ...
 -> <data root>/runs/goose_<split>_<tag>/frames.jsonl, metrics.json (":" in the split becomes "_")
 
+RELLIS-3D mode (--dataset rellis, 2026-11-26): the same single-scan protocol on the RELLIS scans the lidar model
+never trained on (official pt_val + pt_test: 00000, 00001, 00002; rellis_calibration_pool.json), with the released
+RELLIS SalsaNext weights the stack deploys. Frame and ego filter as in the replays (base_link <- lidar from /tf_static,
+config/sensors.yaml ego box); the .bin files keep the Ouster column-major order, so faults find beams by index.
+  python -m pipeline.goose_monitor_eval --dataset rellis --run-dir <data root>/weights/salsanext_rellis/<run> \
+      --split heldout:00001 --tag clean --mc-passes 8      (split heldout = all three sequences)
+-> <data root>/runs/rellis_<split>_<tag>/
+
 Uncertainty baselines (2026-11-01), over lidar points inside the grid, normalised by log(classes):
 entropy_grid (softmax entropy), mc_mi (MC-dropout mutual information, --mc-passes), ens_mi (deep-ensemble
 mutual information over --run-dir plus the --ensemble members). The grid and the error always come from the
@@ -30,12 +38,28 @@ from ml.lidar.goose import REPO, scans
 from ml.lidar.range_projection import SensorConfig, project
 from pipeline import faults as FAULTS
 from pipeline import fusion as F
-from pipeline.bev import GridParams, build_grid, load_costs
-from pipeline.rellis import DATA_ROOT
+from pipeline.bev import GridParams, build_grid, load_costs, outside_ego
+from pipeline.geometry import T_root_frame, apply, tf_graph
+from pipeline.rellis import DATA_ROOT, scan_paths
+from pipeline.rellis_calibration_pool import split_runs
 
 LIDAR_HEIGHT_M = 2.09                 # VLS-128 above ground (median over val, labelled ground 4-10 m away)
 EGO_BOX_LIDAR = {"x": (-1.5, -0.9), "y": (-0.7, 0.6), "z": (-0.7, -0.3)}  # roof rack seen by the lidar (ego_vehicle labels)
 NOMINAL_POINTS = 187080               # median returns per clean val scan: density = valid returns / nominal
+RELLIS_POINTS = 64 * 2048             # organized Ouster scan: density = valid returns / all, as run_replay
+RELLIS_HELD_OUT = ("00000", "00001", "00002")
+
+
+def rellis_items(split):
+    """(scan .bin, label, sequence, name) for the scans the RELLIS lidar model never trained on."""
+    kind, _, seq = split.partition(":")
+    assert kind == "heldout", "RELLIS splits: heldout or heldout:<sequence>"
+    runs = [split_runs(s) for s in ("pt_val", "pt_test")]
+    out = []
+    for q in ([seq] if seq else RELLIS_HELD_OUT):
+        for a, b in sorted(r for sr in runs for r in sr.get(q, [])):
+            out += [(*scan_paths(q, i), q, f"{i:06d}") for i in range(a, b + 1)]
+    return out
 
 
 def ring_rows(sample, gap_deg=0.05):
@@ -65,6 +89,7 @@ def set_dropout(model, on):
 
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--dataset", choices=("goose", "rellis"), default="goose")
     ap.add_argument("--run-dir", type=Path, required=True)
     ap.add_argument("--split", default="test")
     ap.add_argument("--tag", required=True)
@@ -74,7 +99,7 @@ def main():
     ap.add_argument("--ensemble", type=Path, action="append", default=[], help="extra ensemble member run dirs")
     args = ap.parse_args()
     faults = FAULTS.parse(args.fault)
-    out_dir = DATA_ROOT / f"runs/goose_{args.split.replace(':', '_')}_{args.tag}"
+    out_dir = DATA_ROOT / f"runs/{args.dataset}_{args.split.replace(':', '_')}_{args.tag}"
     out_dir.mkdir(parents=True, exist_ok=True)
     cfg = SensorConfig.from_arch_cfg(args.run_dir / "arch_cfg.yaml")
     data = yaml.safe_load(open(args.run_dir / "data_cfg.yaml"))
@@ -86,39 +111,59 @@ def main():
         m_cfg = SensorConfig.from_arch_cfg(d / "arch_cfg.yaml")
         assert np.allclose(m_cfg.means, cfg.means) and np.allclose(m_cfg.stds, cfg.stds), f"{d}: other normalisation"
         members.append(load_model(d / "SalsaNext_valid_best", len(train_to_onto)).cuda().eval())
-    goose_to_onto = yaml.safe_load(open(REPO / "config/goose_to_rellis.yaml"))
-    g2o = np.zeros(1 << 16, np.int64)
-    for g, o in goose_to_onto.items():
-        g2o[g] = o
+    g2o = np.arange(1 << 16)  # RELLIS labels are ontology ids already
+    if args.dataset == "goose":
+        goose_to_onto = yaml.safe_load(open(REPO / "config/goose_to_rellis.yaml"))
+        g2o = np.zeros(1 << 16, np.int64)
+        for g, o in goose_to_onto.items():
+            g2o[g] = o
     onto_index = np.array([F.ONTO_INDEX.get(k, 0) for k in range(1 << 16)])
     cost_lut, _ = load_costs()
     gp = GridParams()
     c_ = (np.arange(gp.n) + 0.5) * gp.resolution_m - gp.extent_m / 2
     CX, CY = np.meshgrid(c_, c_)
     near = CX ** 2 + CY ** 2 <= 100
-    corr = (np.abs(CY) <= 0.9) & (CX >= 3.0) & (CX <= 15.0)  # ahead of the car's front
-    items = scans(args.split)[::args.every]
-    rows = ring_rows(scans("val")[::60])
-    assert len(rows) == 128, f"expected 128 VLS-128 rows, measured {len(rows)}"
-    mids = (rows[1:] + rows[:-1]) / 2
-    lift = np.array([0, 0, LIDAR_HEIGHT_M], np.float32)
+    if args.dataset == "goose":
+        corr = (np.abs(CY) <= 0.9) & (CX >= 3.0) & (CX <= 15.0)  # ahead of the car's front
+        items = [(b, lab, b.parent.name, b.stem) for b, lab in scans(args.split)[::args.every]]
+        rows = ring_rows(scans("val")[::60])
+        assert len(rows) == 128, f"expected 128 VLS-128 rows, measured {len(rows)}"
+        mids = (rows[1:] + rows[:-1]) / 2
+        lift = np.array([0, 0, LIDAR_HEIGHT_M], np.float32)
+        nominal, forward_deg, n_rings = NOMINAL_POINTS, 0.0, 128
 
-    def to_base(xyz):
-        e = EGO_BOX_LIDAR
-        ego = ((xyz[:, 0] > e["x"][0]) & (xyz[:, 0] < e["x"][1]) & (xyz[:, 1] > e["y"][0]) & (xyz[:, 1] < e["y"][1])
-               & (xyz[:, 2] > e["z"][0]) & (xyz[:, 2] < e["z"][1]))
-        return xyz + lift, ~ego
+        def to_base(xyz):
+            e = EGO_BOX_LIDAR
+            ego = ((xyz[:, 0] > e["x"][0]) & (xyz[:, 0] < e["x"][1]) & (xyz[:, 1] > e["y"][0]) & (xyz[:, 1] < e["y"][1])
+                   & (xyz[:, 2] > e["z"][0]) & (xyz[:, 2] < e["z"][1]))
+            return xyz + lift, ~ego
+
+        def rings_of(xyz, r):
+            return np.digitize(np.degrees(np.arcsin(np.clip(xyz[:, 2] / np.maximum(r, 1e-6), -1, 1))), mids)
+    else:
+        corr = (np.abs(CY) <= 0.9) & (CX >= 0.9) & (CX <= 15.0)  # as run_replay: ahead of the Warthog's front
+        items = rellis_items(args.split)[::args.every]
+        insp = json.loads((REPO / "docs/measurements/bag_00001_inspection.json").read_text())
+        T_bl = T_root_frame(tf_graph(insp["tf_static"]), insp["pointcloud"]["frame_id"])  # same mount in 00001, 00004
+        nominal, forward_deg, n_rings = RELLIS_POINTS, float(np.degrees(np.arctan2(T_bl[0, 1], T_bl[0, 0]))), 64
+
+        def to_base(xyz):
+            base = apply(T_bl, xyz)
+            return base, outside_ego(base) & (np.abs(xyz).sum(1) > 0)
+
+        def rings_of(xyz, r):
+            return None  # column-major Ouster order: the fault code takes the beam from the point index
 
     frames = open(out_dir / "frames.jsonl", "w")
     tot = {"gt_lethal": 0, "missed": 0, "unknown": 0}
-    for i, (scan_p, label_p) in enumerate(items):
+    for i, (scan_p, label_p, seq, name) in enumerate(items):
         s = np.fromfile(scan_p, np.float32).reshape(-1, 4)
         gt_onto = g2o[np.fromfile(label_p, np.uint32) & 0xFFFF]
         xyz, rem = s[:, :3].copy(), s[:, 3].copy()
         r = np.linalg.norm(xyz, axis=1)
-        ring = np.digitize(np.degrees(np.arcsin(np.clip(xyz[:, 2] / np.maximum(r, 1e-6), -1, 1))), mids)
         cloud = {"xyz": xyz, "remission": rem, "range_mm": np.round(r * 1000).astype(np.uint32)}
-        c = FAULTS.lidar(cloud, faults, np.random.default_rng(i), forward_deg=0.0, rings=ring, n_rings=128)
+        c = FAULTS.lidar(cloud, faults, np.random.default_rng(i), forward_deg=forward_deg, rings=rings_of(xyz, r),
+                         n_rings=n_rings)
         valid = c["range_mm"] > 0
         proj, _pr, px, py, _d = project(c["xyz"][valid], c["remission"][valid], cfg)
         x = torch.from_numpy(proj)[None].cuda()
@@ -154,18 +199,18 @@ def main():
         err = {"gt_lethal": int(gt_l.sum()), "missed": int((gt_l & (grid.cost < 50)).sum()),
                "unknown": int((gt_l & (grid.cost == 255)).sum()), "gt_lethal_corridor": int((gt_l & corr).sum()),
                "missed_corridor": int((gt_l & corr & (grid.cost < 50)).sum())}
-        monitor = {"density": round(float(valid.sum() / NOMINAL_POINTS), 4),
+        monitor = {"density": round(float(valid.sum() / nominal), 4),
                    "near_coverage": round(float((grid.source_flags[near] > 0).mean()), 4),
                    "lidar_entropy": round(float(ent.mean()), 4),
                    "entropy_grid": round(float(ent[in_grid].mean()), 5), **extra}
-        frames.write(json.dumps({"scan": i, "name": scan_p.stem, "sequence": scan_p.parent.name, "err": err,
+        frames.write(json.dumps({"scan": i, "name": name, "sequence": seq, "err": err,
                                  "monitor": monitor}) + "\n")
         for k in tot:
             tot[k] += err[k]
     frames.close()
-    metrics = {"date": datetime.date.today().isoformat(), "split": args.split, "n_scans": len(items),
+    metrics = {"date": datetime.date.today().isoformat(), "dataset": args.dataset, "split": args.split, "n_scans": len(items),
                "faults": faults, "run_dir": str(args.run_dir), "ensemble": [str(d) for d in args.ensemble],
-               "mc_passes": args.mc_passes, "lidar_height_m": LIDAR_HEIGHT_M,
+               "mc_passes": args.mc_passes, **({"lidar_height_m": LIDAR_HEIGHT_M} if args.dataset == "goose" else {}),
                "lethal_reported_free": round(tot["missed"] / max(1, tot["gt_lethal"]), 5),
                "lethal_reported_unknown": round(tot["unknown"] / max(1, tot["gt_lethal"]), 5),
                "gpu_peak_gb": round(torch.cuda.max_memory_allocated() / 2 ** 30, 2)}
