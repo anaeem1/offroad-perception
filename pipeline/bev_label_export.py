@@ -191,12 +191,14 @@ def bag_scans(bag, cloud_topic, image_topic, n_pick, T_bl, hfov, yaw, gp):
         for c, t, raw in r.messages(connections=clouds):
             if t not in want:
                 continue
-            xyz, inten = decode_pointcloud2(r.deserialize(raw, c.msgtype))
+            msg = r.deserialize(raw, c.msgtype)
+            stamp = msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9  # measurement time, not log time
+            xyz, inten = decode_pointcloud2(msg)
             valid, base = base_points(xyz, T_bl)
             rem = inten[valid] / max(float(np.percentile(inten[valid], 99)), 1e-9) if inten is not None else np.zeros(len(base))
             lay = layers(base, rem, gp)
             img = frames.get(near.get(t))
-            yield ({"id": f"t{t}", "stamp": t * 1e-9, "points": int(len(base)),
+            yield ({"id": f"t{msg.header.stamp.sec}.{msg.header.stamp.nanosec:09d}", "stamp": stamp, "points": int(len(base)),
                     "camera": camera_entry(img, hfov, yaw) if img is not None and hfov else None}, lay, None)
 
 
