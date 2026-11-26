@@ -1,0 +1,51 @@
+{
+  "date": "2026-11-26",
+  "bundle": "rellis_00001_0-1047_pick50",
+  "scans": 50,
+  "gt_lethal_cells_per_scan_median": 1360.0,
+  "definition": "cells the labeller must change from the prefill to reach the RELLIS-3D ground truth (lethal vs not, observed cells); regions = 8-connected groups of such cells, closer to the number of brush strokes or fills",
+  "by_prefill": {
+    "0.3 m": {
+      "cells_per_scan_median": 3719.5,
+      "regions_per_scan_median": 441.0,
+      "regions_5plus_per_scan_median": 78.5,
+      "gt_lethal_missed_per_scan_median": 103.5,
+      "extra_lethal_per_scan_median": 3683.0
+    },
+    "0.5 m": {
+      "cells_per_scan_median": 2211.5,
+      "regions_per_scan_median": 362.5,
+      "regions_5plus_per_scan_median": 62.5,
+      "gt_lethal_missed_per_scan_median": 151.5,
+      "extra_lethal_per_scan_median": 2120.5
+    },
+    "1.0 m": {
+      "cells_per_scan_median": 533.5,
+      "regions_per_scan_median": 148.0,
+      "regions_5plus_per_scan_median": 23.5,
+      "gt_lethal_missed_per_scan_median": 380.5,
+      "extra_lethal_per_scan_median": 164.0
+    },
+    "1.5 m": {
+      "cells_per_scan_median": 673.5,
+      "regions_per_scan_median": 120.0,
+      "regions_5plus_per_scan_median": 24.5,
+      "gt_lethal_missed_per_scan_median": 613.5,
+      "extra_lethal_per_scan_median": 51.0
+    },
+    "2.0 m": {
+      "cells_per_scan_median": 873.5,
+      "regions_per_scan_median": 98.0,
+      "regions_5plus_per_scan_median": 25.5,
+      "gt_lethal_missed_per_scan_median": 838.5,
+      "extra_lethal_per_scan_median": 30.5
+    },
+    "none": {
+      "cells_per_scan_median": 1360.0,
+      "regions_per_scan_median": 59.0,
+      "regions_5plus_per_scan_median": 14.5,
+      "gt_lethal_missed_per_scan_median": 1360.0,
+      "extra_lethal_per_scan_median": 0.0
+    }
+  }
+}

@@ -87,7 +87,7 @@ bringing both models under budget. The Oct 26 feature stop is unchanged.
 README as an architecture document); the second Jetson run moves after the write-up. The deadline stands.
 
 ## Current state
-*Updated 2026-11-04.*
+*Updated 2026-11-26.*
 - **Weeks 1–2 complete; week 3 per ADR-0012.** Held-out 00001 test: wedge mIoU 30.9 → 34.5 fused; lethal cells
   88.8 % lethal / 1.7 % free; MOTA 0.59, IDF1 0.56, 41 IDSW; contract-following planner (offline port,
   `pipeline/planner.py`) moves in 84 % of scans. C++ core = Python reference in all 9 stages.
@@ -126,7 +126,8 @@ README as an architecture document); the second Jetson run moves after the write
   repo-only deploy key `~/.ssh/offroad_perception_deploy` (set as `core.sshCommand` in the repo config):
   `git push`. Owner chose to publish everything as is (server paths, CLAUDE.md, author email).
 - **Demo video public on YouTube (2026-11-01):** https://youtu.be/2L4K43ye_TA, linked from the README GIF and caption.
-- **Next:** result tarballs → Jetson-vs-reference grid comparison; Wi-Fi fix on the board if the owner agrees.
+- **Next:** hardware details from the owner (lidars, robot) → record; owner labels the RELLIS check bundle;
+  lidar-only RELLIS eval for the gate. Jetson: tarballs, Wi-Fi fix (board off Wi-Fi again ~2026-11-10).
 - **Research track (after the application, owner request 2026-10-27):** paper on perception monitors that
   track safety, not inputs. Proposal doc: claude.ai/artifact/1oV5xPPsY1D9NJ66GhjBag. Pilot (`monitor_pilot_00001.json`,
   `pipeline/pilot_monitors.py`, 12 replays with PREFIX=pilot): at fault-free risk, lidar entropy keeps 58 % of
@@ -171,6 +172,23 @@ README as an architecture document); the second Jetson run moves after the write
     exchangeable unit. The RELLIS pilot (`conformal_gate_pilot.json`) used row-level units with 5 s block
     splits; with blocks as units (~10 per half) the 1/(n+1) term alone exceeds alpha, so its finite-sample
     guarantee is not valid as stated. Fix or reword before the paper.
+  - **RELLIS calibration pool (2026-11-26, `rellis_calibration_pool.json`, `pipeline/rellis_calibration_pool.py`):**
+    lidar model never trained on 00000 val+test (1,448), 00001 val+test (2,319; val 1047-2318 tuned the pipeline),
+    00002 test (1,989) = 5,756 scans; 00003/00004 are all training. Raw bags here: 00001, 00004 only; official
+    merged bags for 00000 (23 GB) and 00002 (28 GB) exist (RELLIS-3D README). Units = blocks assigned at random;
+    no threshold exists unless 1/(n_cal+1) <= alpha: pilot pool (00001 test, 5 s) min alpha 0.091, so its 0.0198 was
+    impossible; all held out lidar-only 0.0175 (5 s) / 0.0069 (2 s). Loss autocorr 0.07 at 3 s, density 0.92 at 5 s.
+    Plan: lidar-only eval (scans + poses, like GOOSE) on all 5,756 held-out scans, alpha 0.05/0.075, plus a
+    leave-one-sequence-out test. Not started.
+  - **BEV labelling tool (2026-11-26, `docs/labelling.md`):** `pipeline/bev_label_export.py` (RELLIS scans or any
+    ROS 2 bag -> bundle of height/count/remission layers + camera), `tools/bev_labeler.html` (browser, no server;
+    brush/fill/box, prefill from height, autosave), `pipeline/bev_labels.py` (read, loss, compare). Tested:
+    `node tools/test_bev_labeler.mjs` (JS prefill = Python on 50 scans), GT round trip exact. Prefill effort
+    (`bev_label_prefill_00001.json`): 1.0 m default leaves 534 cells / 148 regions per scan; unchanged it finds 73 %
+    of GT lethal at 81 % precision. Labeller check bundle: `<data root>/labels/rellis_00001_check10/`.
+  - **Own hardware (owner, 2026-11-19):** the lab robot has a lidar, and the owner has a separate lidar. Plan:
+    new-site drives (site commissioning for real) and real sensor faults (shield in front of the spare lidar).
+    Waiting on: lidar models, robot platform/ROS version/odometry/TF/camera, sites, labelling time.
 - Evaluation notes: RELLIS-3D splits are by sequence (00004 is all training data; use 00001); mIoU over
   "present" classes is dominated by tiny-support classes, so report the ≥10k-point mean alongside.
 

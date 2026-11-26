@@ -1,0 +1,583 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BEV Labeller</title>
+<!--
+  Labels the 40 m traversability grid cell by cell (lethal / passable / unsure) for the safety loss:
+  truly lethal cells the pipeline reports free. Bundles come from pipeline/bev_label_export.py; labels are read
+  by pipeline/bev_labels.py. Open this file in a browser (no server needed), load a bundle, label, save.
+  The core functions between "core:begin" and "core:end" use no DOM and are tested by tools/test_bev_labeler.mjs.
+-->
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #ffffff; --ink: #1b1f24; --muted: #5d6670; --line: #d9dde3; --accent: #2563eb;
+    --lethal: #e5484d; --passable: #30a46c; --unsure: #f5a524; --canvas: #0e1116;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0f1215; --panel: #171b20; --ink: #e6e9ed; --muted: #98a2ad; --line: #2a3038; --accent: #60a5fa;
+    }
+  }
+  :root[data-theme="dark"] { --bg: #0f1215; --panel: #171b20; --ink: #e6e9ed; --muted: #98a2ad; --line: #2a3038; --accent: #60a5fa; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; padding: 8px 12px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 16px; margin: 0 8px 0 0; }
+  header .status { color: var(--muted); margin-left: auto; }
+  button, select, input[type=text] { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 9px; }
+  button { cursor: pointer; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button.on { outline: 2px solid var(--accent); outline-offset: 1px; }
+  label.file { border: 1px solid var(--line); border-radius: 6px; padding: 4px 9px; cursor: pointer; background: var(--bg); }
+  label.file input { display: none; }
+  main { display: grid; grid-template-columns: 190px 1fr 320px; height: calc(100vh - 50px); min-height: 420px; }
+  #list { overflow: auto; border-right: 1px solid var(--line); background: var(--panel); }
+  #list div { padding: 4px 10px; cursor: pointer; display: flex; justify-content: space-between; gap: 6px; font-variant-numeric: tabular-nums; }
+  #list div.cur { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+  #list div .done { color: var(--passable); }
+  #view { position: relative; background: var(--canvas); overflow: hidden; }
+  #view canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
+  #readout { position: absolute; left: 8px; bottom: 6px; color: #cfd6de; font: 12px ui-monospace, monospace; text-shadow: 0 1px 2px #000; pointer-events: none; }
+  #empty { position: absolute; inset: 0; display: grid; place-items: center; color: #9aa4ae; text-align: center; padding: 20px; }
+  aside { overflow: auto; background: var(--panel); border-left: 1px solid var(--line); padding: 10px 12px; }
+  aside h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); margin: 14px 0 6px; }
+  aside h2:first-child { margin-top: 0; }
+  .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 4px 0; }
+  .swatch { display: inline-block; width: 11px; height: 11px; border-radius: 3px; margin-right: 5px; vertical-align: -1px; }
+  #cam { width: 100%; border-radius: 6px; display: none; }
+  .rules { color: var(--muted); font-size: 13px; }
+  .rules b { color: var(--ink); }
+  kbd { font: 11px ui-monospace, monospace; border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 4px; }
+  @media (max-width: 900px) {
+    main { grid-template-columns: 1fr; height: auto; }
+    #list { max-height: 140px; border-right: 0; border-bottom: 1px solid var(--line); }
+    #view { height: 70vh; }
+    aside { border-left: 0; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>BEV labeller</h1>
+  <label class="file">Load bundle<input type="file" id="fBundle" accept=".json,.gz"></label>
+  <label class="file">Load labels<input type="file" id="fLabels" accept=".json"></label>
+  <input type="text" id="who" placeholder="Your name" size="12" aria-label="Labeller name">
+  <button class="primary" id="save">Save labels</button>
+  <span class="status" id="status">No bundle loaded</span>
+</header>
+<main>
+  <div id="list" aria-label="Scans"></div>
+  <div id="view">
+    <canvas id="cv"></canvas>
+    <div id="readout"></div>
+    <div id="empty">Load a bundle made by <code>pipeline/bev_label_export.py</code>.<br>Forward (+x) is up; the machine is at the centre.</div>
+  </div>
+  <aside>
+    <h2>Label</h2>
+    <div class="row" id="labelButtons">
+      <button data-v="2"><span class="swatch" style="background:var(--lethal)"></span>Lethal <kbd>1</kbd></button>
+      <button data-v="1"><span class="swatch" style="background:var(--passable)"></span>Passable <kbd>2</kbd></button>
+      <button data-v="3"><span class="swatch" style="background:var(--unsure)"></span>Unsure <kbd>3</kbd></button>
+      <button data-v="0">Erase <kbd>0</kbd></button>
+    </div>
+    <div class="row" id="toolButtons">
+      <button data-t="brush">Brush <kbd>B</kbd></button>
+      <button data-t="fill">Fill <kbd>F</kbd></button>
+      <button data-t="rect">Box <kbd>R</kbd></button>
+    </div>
+    <div class="row">Brush <input type="range" id="size" min="0" max="15" value="3"> <span id="sizeV">r = 3 cells</span></div>
+    <div class="row"><label><input type="checkbox" id="onlyPts" checked> Paint only cells with points</label></div>
+    <div class="row">
+      <button id="undo">Undo <kbd>Z</kbd></button>
+      <button id="reset">Reset to prefill</button>
+    </div>
+    <div class="row">Prefill lethal above
+      <select id="prefill"><option value="0.3">0.3 m</option><option value="0.5">0.5 m</option>
+        <option value="1" selected>1.0 m</option><option value="1.5">1.5 m</option><option value="2">2.0 m</option>
+        <option value="none">none</option></select>
+    </div>
+    <div class="row"><button class="primary" id="next">Mark reviewed, next <kbd>Enter</kbd></button></div>
+
+    <h2>View</h2>
+    <div class="row">Layer <select id="layer"><option value="height">Height above ground</option>
+      <option value="count">Point count</option><option value="remission">Remission</option></select> <kbd>L</kbd></div>
+    <div class="row">Label opacity <input type="range" id="alpha" min="0" max="100" value="55"> <kbd>H</kbd> hides</div>
+    <div class="row"><button id="fit">Fit view</button> <span class="rules">Wheel zooms, right-drag or Space+drag pans</span></div>
+    <img id="cam" alt="Camera image for this scan">
+
+    <h2>Rules</h2>
+    <div class="rules">
+      <p><b>Lethal</b>: the machine must not enter. Trees, poles, posts, rocks, logs and objects taller than about
+      30 cm, buildings, fences, barriers, vehicles, people, deep water, drop-offs.</p>
+      <p><b>Passable</b>: dirt, gravel, asphalt, concrete, grass (even tall), bushes, mud, puddles, rubble. These
+      are costly but not lethal in the cost table (<code>config/class_costs.yaml</code>).</p>
+      <p><b>Unsure</b>: you cannot tell from the points and the image. Unsure cells are left out of the loss.</p>
+      <p><b>Purple</b> cells have points only more than 2.5 m above the ground, usually tree canopy. The cost table
+      and the RELLIS-3D ground truth count canopy as lethal, so the prefill marks them lethal; keep that unless it is
+      clearly not a tree or structure.</p>
+      <p>Cells without points can stay unlabelled. Paint the footprint of an object, not its shadow behind it.</p>
+      <p><kbd>N</kbd>/<kbd>P</kbd> next / previous scan. Time is counted only while you work on a scan.</p>
+    </div>
+  </aside>
+</main>
+<script>
+// core:begin
+const UNOBSERVED = -32768, OVERHEAD = 32767;  // OVERHEAD: points only above the 2.5 m clearance (canopy)
+const LABEL = { unlabelled: 0, passable: 1, lethal: 2, unsure: 3 };
+
+function b64ToBytes(s) {
+  const bin = atob(s);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+function bytesToB64(u8) {
+  let s = "";
+  for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+
+function decodeLayer(s, dtype) {  // little-endian, as numpy writes '<i2' / '<u2'
+  const u8 = b64ToBytes(s);
+  const buf = u8.buffer.slice(u8.byteOffset, u8.byteOffset + u8.byteLength);
+  if (dtype === "i2") return new Int16Array(buf);
+  if (dtype === "u2") return new Uint16Array(buf);
+  return new Uint8Array(buf);
+}
+
+// Same rule as pipeline/bev_label_export.py prefill(): lethal above threshold (null: none), else passable if observed.
+function prefillFrom(heightMm, thresholdM) {
+  const out = new Uint8Array(heightMm.length);
+  for (let i = 0; i < heightMm.length; i++) {
+    const h = heightMm[i];
+    if (h === UNOBSERVED) continue;
+    out[i] = thresholdM !== null && h > thresholdM * 1000 ? LABEL.lethal : LABEL.passable;
+  }
+  return out;
+}
+
+function diskCells(n, r, c, radius) {
+  const cells = [];
+  for (let dr = -radius; dr <= radius; dr++)
+    for (let dc = -radius; dc <= radius; dc++) {
+      if (dr * dr + dc * dc > radius * radius + radius) continue;
+      const rr = r + dr, cc = c + dc;
+      if (rr >= 0 && rr < n && cc >= 0 && cc < n) cells.push(rr * n + cc);
+    }
+  return cells;
+}
+
+function lineCells(r0, c0, r1, c1) {  // cells stepped between two brush positions, so fast strokes leave no gaps
+  const steps = Math.max(Math.abs(r1 - r0), Math.abs(c1 - c0), 1);
+  const out = [];
+  for (let k = 0; k <= steps; k++) out.push([Math.round(r0 + (r1 - r0) * k / steps), Math.round(c0 + (c1 - c0) * k / steps)]);
+  return out;
+}
+
+function rectCells(n, r0, c0, r1, c1) {
+  const cells = [];
+  for (let r = Math.max(0, Math.min(r0, r1)); r <= Math.min(n - 1, Math.max(r0, r1)); r++)
+    for (let c = Math.max(0, Math.min(c0, c1)); c <= Math.min(n - 1, Math.max(c0, c1)); c++) cells.push(r * n + c);
+  return cells;
+}
+
+// 4-connected region of cells sharing the start cell's label (and, if `mask`, only cells where mask is true).
+function floodCells(labels, n, start, mask) {
+  const target = labels[start], seen = new Uint8Array(labels.length), stack = [start], out = [];
+  if (mask && !mask[start]) return out;
+  seen[start] = 1;
+  while (stack.length) {
+    const i = stack.pop();
+    out.push(i);
+    const r = (i / n) | 0, c = i % n;
+    const nb = [r > 0 ? i - n : -1, r < n - 1 ? i + n : -1, c > 0 ? i - 1 : -1, c < n - 1 ? i + 1 : -1];
+    for (const j of nb) {
+      if (j < 0 || seen[j] || labels[j] !== target || (mask && !mask[j])) continue;
+      seen[j] = 1;
+      stack.push(j);
+    }
+  }
+  return out;
+}
+
+// Sets cells to value; returns the undo record (only cells that changed).
+function applyCells(labels, cells, value, mask) {
+  const idx = [], old = [];
+  for (const i of cells) {
+    if ((mask && !mask[i]) || labels[i] === value) continue;
+    idx.push(i); old.push(labels[i]); labels[i] = value;
+  }
+  return { idx, old };
+}
+
+function undoRecord(labels, rec) {
+  for (let k = rec.idx.length - 1; k >= 0; k--) labels[rec.idx[k]] = rec.old[k];
+}
+
+function countChanged(a, b) {
+  let k = 0;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) k++;
+  return k;
+}
+
+function cellToMetres(grid, r, c) {  // screen row 0 = +x edge, col 0 = +y edge, base_link at the centre
+  const half = grid.extent_m / 2, res = grid.resolution_m;
+  return { x: half - (r + 0.5) * res, y: half - (c + 0.5) * res };
+}
+// core:end
+
+// ---- app ------------------------------------------------------------------------------------------------
+const $ = (id) => document.getElementById(id);
+const cv = $("cv"), ctx = cv.getContext("2d");
+const S = {
+  bundle: null, n: 0, cur: -1, scans: [],  // scans[k] = {labels, prefill, observed, height, count, rem, reviewed, seconds, threshold, undo}
+  value: LABEL.lethal, tool: "brush", radius: 3, alpha: 0.55, showLabels: true, layer: "height",
+  scale: 4, panX: 0, panY: 0, lastInput: 0, dirty: false,
+};
+const bgCanvas = document.createElement("canvas"), lbCanvas = document.createElement("canvas");
+
+function setStatus(msg) { $("status").textContent = msg; }
+
+function storageKey() { return S.bundle ? "bevlabels:" + S.bundle.id : null; }
+
+function thresholdValue() { const v = $("prefill").value; return v === "none" ? null : parseFloat(v); }
+
+async function readFileText(file) {
+  if (file.name.endsWith(".gz")) {
+    const ds = file.stream().pipeThrough(new DecompressionStream("gzip"));
+    return await new Response(ds).text();
+  }
+  return await file.text();
+}
+
+async function loadBundle(file) {
+  setStatus("Reading " + file.name + "…");
+  let b;
+  try { b = JSON.parse(await readFileText(file)); } catch (e) { setStatus("Not a bundle: " + e.message); return; }
+  if (b.format !== "bev-bundle/1") { setStatus("Unknown format: " + b.format); return; }
+  S.bundle = b; S.n = b.grid.n;
+  const thr = thresholdValue();
+  S.scans = b.scans.map((s) => {
+    const height = decodeLayer(s.layers.height_mm, "i2");
+    const observed = new Uint8Array(height.length);
+    for (let i = 0; i < height.length; i++) observed[i] = height[i] !== UNOBSERVED ? 1 : 0;
+    const prefill = prefillFrom(height, thr);
+    return { id: s.id, height, observed, count: decodeLayer(s.layers.count, "u2"), rem: decodeLayer(s.layers.remission, "u1"),
+             camera: s.camera, prefill, labels: prefill.slice(), threshold: thr, reviewed: false, seconds: 0, undo: [] };
+  });
+  bgCanvas.width = lbCanvas.width = S.n; bgCanvas.height = lbCanvas.height = S.n;
+  restoreDraft();
+  $("empty").style.display = "none";
+  renderList(); select(0); fitView();
+}
+
+function mergeLabels(obj) {
+  if (obj.format !== "bev-labels/1") { setStatus("Unknown labels format"); return 0; }
+  if (S.bundle && obj.bundle !== S.bundle.id) setStatus("Labels are for bundle " + obj.bundle + "; loading the matching scans");
+  let k = 0;
+  for (const sc of S.scans) {
+    const e = obj.scans[sc.id];
+    if (!e) continue;
+    sc.labels = decodeLayer(e.labels, "u1"); sc.reviewed = !!e.reviewed; sc.seconds = e.seconds || 0;
+    if (e.prefill_threshold_m !== undefined) { sc.threshold = e.prefill_threshold_m; sc.prefill = prefillFrom(sc.height, sc.threshold); }
+    sc.undo = []; k++;
+  }
+  if (obj.labeller && !$("who").value) $("who").value = obj.labeller;
+  return k;
+}
+
+function labelsObject() {
+  const scans = {};
+  for (const sc of S.scans) {
+    if (!sc.reviewed && countChanged(sc.labels, sc.prefill) === 0 && sc.seconds === 0) continue;
+    scans[sc.id] = { labels: bytesToB64(sc.labels), reviewed: sc.reviewed, seconds: Math.round(sc.seconds),
+                     prefill_threshold_m: sc.threshold, changed_cells: countChanged(sc.labels, sc.prefill) };
+  }
+  return { format: "bev-labels/1", bundle: S.bundle.id, labeller: $("who").value || "anonymous",
+           saved: new Date().toISOString(), tool: "tools/bev_labeler.html", scans };
+}
+
+function saveDraft() {
+  if (!S.bundle || !S.dirty) return;
+  try { localStorage.setItem(storageKey(), JSON.stringify(labelsObject())); S.dirty = false; }
+  catch (e) { setStatus("Autosave unavailable (" + e.name + "): save labels to a file"); }
+}
+
+function restoreDraft() {
+  let raw = null;
+  try { raw = localStorage.getItem(storageKey()); } catch (e) { return; }
+  if (!raw) return;
+  try { const k = mergeLabels(JSON.parse(raw)); if (k) setStatus("Restored " + k + " scans from this browser's autosave"); } catch (e) {}
+}
+
+function download() {
+  if (!S.bundle) return;
+  const obj = labelsObject(), who = (obj.labeller || "anonymous").replace(/[^\w-]+/g, "_");
+  const blob = new Blob([JSON.stringify(obj)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = `labels_${S.bundle.id}_${who}.json`;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  setStatus("Saved " + Object.keys(obj.scans).length + " scans to " + a.download);
+}
+
+// ---- drawing -------------------------------------------------------------------------------------------
+function heightColour(mm) {  // dark blue (ground) -> teal -> yellow at 0.3 m -> orange -> near white at 2 m+
+  if (mm === OVERHEAD) return [150, 96, 210];
+  const stops = [[0, [32, 52, 92]], [150, [38, 130, 142]], [300, [240, 214, 60]], [1000, [240, 120, 40]], [2000, [252, 240, 230]]];
+  if (mm <= 0) return stops[0][1];
+  for (let k = 1; k < stops.length; k++) {
+    if (mm <= stops[k][0]) {
+      const [a, ca] = stops[k - 1], [b, cb] = stops[k], t = (mm - a) / (b - a);
+      return ca.map((v, j) => Math.round(v + (cb[j] - v) * t));
+    }
+  }
+  return stops[stops.length - 1][1];
+}
+
+function drawBackground() {
+  const sc = S.scans[S.cur], n = S.n, img = bgCanvas.getContext("2d").createImageData(n, n), d = img.data;
+  for (let i = 0; i < n * n; i++) {
+    let rgb = [14, 17, 22];
+    if (sc.observed[i]) {
+      if (S.layer === "height") rgb = heightColour(sc.height[i]);
+      else if (S.layer === "count") { const v = Math.min(255, 40 + 50 * Math.log2(1 + sc.count[i])); rgb = [v, v, v]; }
+      else { const v = 30 + 0.88 * sc.rem[i]; rgb = [v, v, v]; }
+    }
+    d[4 * i] = rgb[0]; d[4 * i + 1] = rgb[1]; d[4 * i + 2] = rgb[2]; d[4 * i + 3] = 255;
+  }
+  bgCanvas.getContext("2d").putImageData(img, 0, 0);
+}
+
+const LABEL_RGB = { 1: [48, 164, 108], 2: [229, 72, 77], 3: [245, 165, 36] };
+function drawLabels() {
+  const sc = S.scans[S.cur], n = S.n, img = lbCanvas.getContext("2d").createImageData(n, n), d = img.data;
+  for (let i = 0; i < n * n; i++) {
+    const rgb = LABEL_RGB[sc.labels[i]];
+    if (!rgb) continue;
+    d[4 * i] = rgb[0]; d[4 * i + 1] = rgb[1]; d[4 * i + 2] = rgb[2];
+    d[4 * i + 3] = sc.labels[i] === LABEL.passable ? 90 : 255;  // passable stays faint so the terrain shows through
+  }
+  lbCanvas.getContext("2d").putImageData(img, 0, 0);
+}
+
+function render(rectPreview) {
+  const w = cv.clientWidth, h = cv.clientHeight, dpr = window.devicePixelRatio || 1;
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = "#0e1116"; ctx.fillRect(0, 0, w, h);
+  if (S.cur < 0) return;
+  const n = S.n, g = S.bundle.grid, cellPx = S.scale, px = (m) => m / g.resolution_m * cellPx;
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(bgCanvas, S.panX, S.panY, n * cellPx, n * cellPx);
+  if (S.showLabels) { ctx.globalAlpha = S.alpha; ctx.drawImage(lbCanvas, S.panX, S.panY, n * cellPx, n * cellPx); ctx.globalAlpha = 1; }
+  const cx = S.panX + n * cellPx / 2, cy = S.panY + n * cellPx / 2;
+  ctx.strokeStyle = "rgba(255,255,255,0.25)"; ctx.lineWidth = 1;
+  for (const r of [5, 10, 15, 20]) { ctx.beginPath(); ctx.arc(cx, cy, px(r), 0, 2 * Math.PI); ctx.stroke(); }
+  ctx.fillStyle = "rgba(255,255,255,0.45)"; ctx.font = "11px ui-monospace, monospace";
+  for (const r of [5, 10, 15]) ctx.fillText(r + " m", cx + 3, cy - px(r) - 3);
+  const cam = S.scans[S.cur].camera;
+  if (cam && cam.hfov_deg) {  // camera field of view; angles from +x (up) towards +y (left)
+    ctx.strokeStyle = "rgba(96,165,250,0.7)";
+    for (const s of [-1, 1]) {
+      const a = (cam.yaw_deg + s * cam.hfov_deg / 2) * Math.PI / 180;
+      ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx - Math.sin(a) * px(20), cy - Math.cos(a) * px(20)); ctx.stroke();
+    }
+  }
+  const e = S.bundle.ego_box_m;  // the machine itself, forward up
+  ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1.5;
+  ctx.strokeRect(cx - px(e.y[1]), cy - px(e.x[1]), px(e.y[1] - e.y[0]), px(e.x[1] - e.x[0]));
+  ctx.beginPath(); ctx.moveTo(cx, cy - px(e.x[1])); ctx.lineTo(cx, cy - px(e.x[1]) - 10); ctx.stroke();
+  if (rectPreview) {
+    const [r0, c0, r1, c1] = rectPreview;
+    ctx.strokeStyle = "#ffffff"; ctx.setLineDash([4, 3]);
+    ctx.strokeRect(S.panX + Math.min(c0, c1) * cellPx, S.panY + Math.min(r0, r1) * cellPx,
+                   (Math.abs(c1 - c0) + 1) * cellPx, (Math.abs(r1 - r0) + 1) * cellPx);
+    ctx.setLineDash([]);
+  }
+  if (S.hover && S.tool === "brush") {
+    ctx.strokeStyle = "rgba(255,255,255,0.8)";
+    ctx.beginPath(); ctx.arc(S.panX + (S.hover[1] + 0.5) * cellPx, S.panY + (S.hover[0] + 0.5) * cellPx, (S.radius + 0.5) * cellPx, 0, 2 * Math.PI); ctx.stroke();
+  }
+}
+
+function fitView() {
+  const w = cv.clientWidth, h = cv.clientHeight;
+  S.scale = Math.max(1, Math.floor(Math.min(w, h) / S.n * 100) / 100);
+  S.panX = (w - S.n * S.scale) / 2; S.panY = (h - S.n * S.scale) / 2;
+  render();
+}
+
+function renderList() {
+  const el = $("list");
+  el.innerHTML = "";
+  S.scans.forEach((sc, k) => {
+    const d = document.createElement("div");
+    d.className = k === S.cur ? "cur" : "";
+    d.innerHTML = `<span>${sc.id}</span><span class="${sc.reviewed ? "done" : ""}">${sc.reviewed ? "✓" : ""} ${Math.round(sc.seconds)}s</span>`;
+    d.onclick = () => select(k);
+    el.appendChild(d);
+  });
+  const done = S.scans.filter((s) => s.reviewed).length;
+  setStatus(`${S.bundle.id}: ${done} / ${S.scans.length} reviewed`);
+}
+
+function select(k) {
+  if (k < 0 || k >= S.scans.length) return;
+  S.cur = k;
+  const sc = S.scans[k];
+  $("prefill").value = sc.threshold === null ? "none" : String(sc.threshold);
+  const img = $("cam");
+  if (sc.camera) { img.src = "data:image/jpeg;base64," + sc.camera.jpeg_b64; img.style.display = "block"; }
+  else { img.removeAttribute("src"); img.style.display = "none"; }
+  drawBackground(); drawLabels(); renderList(); render();
+  const cur = $("list").children[k];
+  if (cur) cur.scrollIntoView({ block: "nearest" });
+}
+
+// ---- input ---------------------------------------------------------------------------------------------
+function cellAt(ev) {
+  const r = cv.getBoundingClientRect();
+  const c = Math.floor((ev.clientX - r.left - S.panX) / S.scale), rr = Math.floor((ev.clientY - r.top - S.panY) / S.scale);
+  return rr >= 0 && rr < S.n && c >= 0 && c < S.n ? [rr, c] : null;
+}
+
+function commit(rec) {
+  if (!rec.idx.length) return;
+  const sc = S.scans[S.cur];
+  sc.undo.push(rec); if (sc.undo.length > 200) sc.undo.shift();
+  S.dirty = true; drawLabels(); render();
+}
+
+let stroke = null, panning = null, spaceDown = false, rectStart = null;
+cv.addEventListener("contextmenu", (e) => e.preventDefault());
+cv.addEventListener("pointerdown", (ev) => {
+  if (S.cur < 0) return;
+  S.lastInput = Date.now();
+  cv.setPointerCapture(ev.pointerId);
+  if (ev.button === 2 || ev.button === 1 || spaceDown) { panning = [ev.clientX - S.panX, ev.clientY - S.panY]; return; }
+  const cell = cellAt(ev);
+  if (!cell) return;
+  const sc = S.scans[S.cur], mask = $("onlyPts").checked ? sc.observed : null;
+  if (S.tool === "fill") { commit(applyCells(sc.labels, floodCells(sc.labels, S.n, cell[0] * S.n + cell[1], mask), S.value, mask)); return; }
+  if (S.tool === "rect") { rectStart = cell; return; }
+  stroke = { last: cell, rec: { idx: [], old: [] } };
+  paintAt(cell, cell);
+});
+cv.addEventListener("pointermove", (ev) => {
+  if (S.cur < 0) return;
+  const cell = cellAt(ev);
+  S.hover = cell;
+  if (panning) { S.panX = ev.clientX - panning[0]; S.panY = ev.clientY - panning[1]; render(); return; }
+  if (cell) {
+    const sc = S.scans[S.cur], i = cell[0] * S.n + cell[1], m = cellToMetres(S.bundle.grid, cell[0], cell[1]);
+    const h = !sc.observed[i] ? "no points" : sc.height[i] === OVERHEAD ? "only overhead points" : (sc.height[i] / 1000).toFixed(2) + " m";
+    $("readout").textContent = `x ${m.x.toFixed(1)} m  y ${m.y.toFixed(1)} m  height ${h}  points ${sc.count[i]}  label ${["–", "passable", "LETHAL", "unsure"][sc.labels[i]]}`;
+  }
+  if (stroke && cell) { S.lastInput = Date.now(); paintAt(stroke.last, cell); stroke.last = cell; return; }
+  if (rectStart && cell) { render([rectStart[0], rectStart[1], cell[0], cell[1]]); return; }
+  render();
+});
+cv.addEventListener("pointerup", (ev) => {
+  if (panning) { panning = null; return; }
+  if (stroke) { commit(stroke.rec); stroke = null; return; }
+  if (rectStart) {
+    const cell = cellAt(ev) || rectStart, sc = S.scans[S.cur], mask = $("onlyPts").checked ? sc.observed : null;
+    commit(applyCells(sc.labels, rectCells(S.n, rectStart[0], rectStart[1], cell[0], cell[1]), S.value, mask));
+    rectStart = null;
+  }
+});
+function paintAt(from, to) {
+  const sc = S.scans[S.cur], mask = $("onlyPts").checked ? sc.observed : null, cells = [];
+  for (const [r, c] of lineCells(from[0], from[1], to[0], to[1])) cells.push(...diskCells(S.n, r, c, S.radius));
+  const rec = applyCells(sc.labels, cells, S.value, mask);
+  stroke.rec.idx.push(...rec.idx); stroke.rec.old.push(...rec.old);
+  if (rec.idx.length) { drawLabels(); render(); }
+}
+cv.addEventListener("wheel", (ev) => {
+  if (S.cur < 0) return;
+  ev.preventDefault();
+  const r = cv.getBoundingClientRect(), mx = ev.clientX - r.left, my = ev.clientY - r.top;
+  const f = Math.exp(-ev.deltaY * 0.0015), s = Math.min(40, Math.max(1, S.scale * f));
+  S.panX = mx - (mx - S.panX) * s / S.scale; S.panY = my - (my - S.panY) * s / S.scale; S.scale = s;
+  render();
+}, { passive: false });
+
+function setValue(v) { S.value = v; document.querySelectorAll("#labelButtons button").forEach((b) => b.classList.toggle("on", +b.dataset.v === v)); }
+function setTool(t) { S.tool = t; document.querySelectorAll("#toolButtons button").forEach((b) => b.classList.toggle("on", b.dataset.t === t)); render(); }
+function undo() { const sc = S.scans[S.cur]; if (sc && sc.undo.length) { undoRecord(sc.labels, sc.undo.pop()); S.dirty = true; drawLabels(); render(); } }
+function nextReviewed() {
+  if (S.cur < 0) return;
+  S.scans[S.cur].reviewed = true; S.dirty = true; saveDraft();
+  if (S.cur < S.scans.length - 1) select(S.cur + 1); else renderList();
+}
+function resetScan() {
+  const sc = S.scans[S.cur];
+  if (!sc) return;
+  sc.threshold = thresholdValue(); sc.prefill = prefillFrom(sc.height, sc.threshold);
+  const rec = { idx: [], old: [] };
+  for (let i = 0; i < sc.labels.length; i++)
+    if (sc.labels[i] !== sc.prefill[i]) { rec.idx.push(i); rec.old.push(sc.labels[i]); sc.labels[i] = sc.prefill[i]; }
+  commit(rec);
+}
+
+document.querySelectorAll("#labelButtons button").forEach((b) => (b.onclick = () => setValue(+b.dataset.v)));
+document.querySelectorAll("#toolButtons button").forEach((b) => (b.onclick = () => setTool(b.dataset.t)));
+$("size").oninput = (e) => { S.radius = +e.target.value; $("sizeV").textContent = `r = ${S.radius} cells`; };
+$("alpha").oninput = (e) => { S.alpha = e.target.value / 100; render(); };
+$("layer").onchange = (e) => { S.layer = e.target.value; if (S.cur >= 0) { drawBackground(); render(); } };
+$("prefill").onchange = () => {
+  const sc = S.scans[S.cur];
+  if (!sc) return;
+  if (countChanged(sc.labels, sc.prefill) === 0) resetScan();  // untouched scan: just re-prefill
+  else setStatus("Prefill changes apply when you press Reset to prefill (this scan has edits)");
+};
+$("undo").onclick = undo; $("reset").onclick = resetScan; $("next").onclick = nextReviewed; $("fit").onclick = fitView;
+$("save").onclick = download;
+$("fBundle").onchange = (e) => e.target.files[0] && loadBundle(e.target.files[0]);
+$("fLabels").onchange = async (e) => {
+  const f = e.target.files[0];
+  if (!f || !S.bundle) { setStatus("Load the bundle first"); return; }
+  try { const k = mergeLabels(JSON.parse(await f.text())); S.dirty = true; select(S.cur); setStatus("Loaded labels for " + k + " scans"); }
+  catch (err) { setStatus("Not a labels file: " + err.message); }
+};
+window.addEventListener("keydown", (ev) => {
+  if ((ev.target.tagName === "INPUT" && ev.target.type === "text") || ev.target.tagName === "SELECT") return;
+  S.lastInput = Date.now();
+  const k = ev.key.toLowerCase();
+  if (k === " ") { spaceDown = true; ev.preventDefault(); return; }
+  if (k === "1") setValue(LABEL.lethal); else if (k === "2") setValue(LABEL.passable);
+  else if (k === "3") setValue(LABEL.unsure); else if (k === "0") setValue(LABEL.unlabelled);
+  else if (k === "b") setTool("brush"); else if (k === "f") setTool("fill"); else if (k === "r") setTool("rect");
+  else if (k === "z") undo();
+  else if (k === "[") { $("size").value = Math.max(0, S.radius - 1); $("size").oninput({ target: $("size") }); render(); }
+  else if (k === "]") { $("size").value = Math.min(15, S.radius + 1); $("size").oninput({ target: $("size") }); render(); }
+  else if (k === "h") { S.showLabels = !S.showLabels; render(); }
+  else if (k === "l") { const o = ["height", "count", "remission"]; $("layer").value = o[(o.indexOf(S.layer) + 1) % 3]; $("layer").onchange({ target: $("layer") }); }
+  else if (k === "n" || k === "arrowright") select(S.cur + 1);
+  else if (k === "p" || k === "arrowleft") select(S.cur - 1);
+  else if (k === "enter") nextReviewed();
+  else return;
+  ev.preventDefault();
+});
+window.addEventListener("keyup", (ev) => { if (ev.key === " ") spaceDown = false; });
+// Give keyboard shortcuts back after a slider, checkbox or dropdown is used.
+document.querySelectorAll("input[type=range], input[type=checkbox], select").forEach((el) => el.addEventListener("change", () => el.blur()));
+cv.addEventListener("pointerleave", () => { S.hover = null; render(); });
+window.addEventListener("resize", () => render());
+window.addEventListener("beforeunload", (ev) => { saveDraft(); });
+setInterval(() => {  // working time per scan: counted while the page is visible and input came in the last 30 s
+  const sc = S.scans[S.cur];
+  if (sc && document.visibilityState === "visible" && Date.now() - S.lastInput < 30000) {
+    sc.seconds += 1; S.dirty = true;
+    if (sc.seconds % 10 === 0) renderList();
+  }
+}, 1000);
+setInterval(saveDraft, 15000);
+setValue(LABEL.lethal); setTool("brush"); render();
+</script>
+</body>
+</html>

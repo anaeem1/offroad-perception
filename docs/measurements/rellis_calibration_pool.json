@@ -1,0 +1,141 @@
+{
+  "date": "2026-11-26",
+  "sequences": {
+    "00000": {
+      "train_scans": 1399,
+      "held_out_ranges": [
+        {
+          "split": "pt_test",
+          "scans": [
+            0,
+            306
+          ],
+          "n": 307,
+          "tuned_pipeline": false
+        },
+        {
+          "split": "pt_val",
+          "scans": [
+            1706,
+            2846
+          ],
+          "n": 1141,
+          "tuned_pipeline": false
+        }
+      ],
+      "raw_bag_here": false,
+      "official_merged_bag_gb": 23
+    },
+    "00001": {
+      "train_scans": 0,
+      "held_out_ranges": [
+        {
+          "split": "pt_test",
+          "scans": [
+            0,
+            1046
+          ],
+          "n": 1047,
+          "tuned_pipeline": false
+        },
+        {
+          "split": "pt_val",
+          "scans": [
+            1047,
+            2318
+          ],
+          "n": 1272,
+          "tuned_pipeline": true
+        }
+      ],
+      "raw_bag_here": true,
+      "official_merged_bag_gb": 16
+    },
+    "00002": {
+      "train_scans": 2158,
+      "held_out_ranges": [
+        {
+          "split": "pt_test",
+          "scans": [
+            2158,
+            4146
+          ],
+          "n": 1989,
+          "tuned_pipeline": false
+        }
+      ],
+      "raw_bag_here": false,
+      "official_merged_bag_gb": 28
+    },
+    "00003": {
+      "train_scans": 2184,
+      "held_out_ranges": [],
+      "raw_bag_here": false,
+      "official_merged_bag_gb": 15
+    },
+    "00004": {
+      "train_scans": 2059,
+      "held_out_ranges": [],
+      "raw_bag_here": true,
+      "official_merged_bag_gb": 14
+    }
+  },
+  "pools": {
+    "00001 test (pilot)": {
+      "scans": 1047,
+      "blocks_2s": 52,
+      "min_alpha_half_split_2s": 0.037,
+      "blocks_5s": 20,
+      "min_alpha_half_split_5s": 0.0909
+    },
+    "00001 all held out (val tuned the pipeline)": {
+      "scans": 2319,
+      "blocks_2s": 115,
+      "min_alpha_half_split_2s": 0.0172,
+      "blocks_5s": 45,
+      "min_alpha_half_split_5s": 0.0435
+    },
+    "all held out, lidar only (00000, 00001, 00002)": {
+      "scans": 5756,
+      "blocks_2s": 286,
+      "min_alpha_half_split_2s": 0.0069,
+      "blocks_5s": 112,
+      "min_alpha_half_split_5s": 0.0175
+    },
+    "all held out, lidar only, without 00001 val": {
+      "scans": 4484,
+      "blocks_2s": 223,
+      "min_alpha_half_split_2s": 0.0089,
+      "blocks_5s": 87,
+      "min_alpha_half_split_5s": 0.0227
+    }
+  },
+  "autocorrelation_00001_test_clean": {
+    "scans": 1047,
+    "loss_mean": 0.01979,
+    "loss": {
+      "0.1s": 0.346,
+      "0.5s": 0.274,
+      "1s": 0.175,
+      "2s": 0.115,
+      "3s": 0.066,
+      "5s": 0.038,
+      "10s": -0.007,
+      "20s": 0.016
+    },
+    "density": {
+      "0.1s": 1.0,
+      "0.5s": 0.998,
+      "1s": 0.994,
+      "2s": 0.983,
+      "3s": 0.967,
+      "5s": 0.922,
+      "10s": 0.774,
+      "20s": 0.356
+    }
+  },
+  "notes": [
+    "Units are blocks assigned to calibration or test at random, so the guarantee holds over random splits of these drives whatever the correlation between blocks; the block length only sets how far calibration and test are apart in time. It says nothing about a new drive (see LORO).",
+    "min_alpha: with n_cal units the gate exists only if 1/(n_cal+1) <= alpha; coverage needs alpha well above it. The pilot's alpha (clean mean, 0.0198) is below the 00001 minimum at 5 s blocks."
+  ]
+}
